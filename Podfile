@@ -1,25 +1,22 @@
-platform :ios, '13.0'
+deployment_target = '15.0'
+platform :ios, deployment_target
 
 inhibit_all_warnings!
 source 'https://github.com/lynx-family/Specs.git'
 source 'https://cdn.cocoapods.org/'
 
+lynx_version = File.read(File.join(__dir__, 'LYNX_VERSION')).strip
+
 target 'LynxPrebuild' do
-  use_frameworks! # Dynamic framework for resource bundle support
+  use_frameworks! linkage: :static
 
-  pod 'Lynx', '4.1.0', subspecs: %w[Framework]
+  pod 'Lynx', path: 'official/Lynx.podspec'
+  pod 'LynxDevtool', path: 'official/LynxDevtool.podspec'
+  pod 'LynxServiceAPI', path: 'official/LynxServiceAPI.podspec'
 
-  pod 'PrimJS', '4.1.1', subspecs: %w[quickjs napi]
+  pod 'LynxService', lynx_version, subspecs: %w[Devtool]
 
-  pod 'LynxService', '4.1.0', subspecs: [
-    'Devtool'
-  ]
-  pod 'LynxDevtool', '4.1.0'
-
-  pod 'DebugRouter', '5.0.15'
-  pod 'DebugRouter/MessageTransceiverEnable', '5.0.15'
-
-  pod 'XElement', '4.1.0', subspecs: %w[
+  pod 'XElement', lynx_version, subspecs: %w[
     BlurView
     Input
     Overlay
@@ -31,15 +28,9 @@ target 'LynxPrebuild' do
 end
 
 post_install do |installer|
-  target = installer.pods_project.targets.find { |t| t.name == 'LynxDevtool' }
-  next unless target
-
-  stubs = target.source_build_phase.files.select do |bf|
-    bf.file_ref&.path.to_s.match?(/rts_inspector_manager_factory_stub(_ios)?\.cc\z/)
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = deployment_target
+    end
   end
-  next unless stubs.size == 2
-
-  ios_stub = stubs.find { |bf| bf.file_ref.path.to_s.end_with?('_stub_ios.cc') }
-  target.source_build_phase.remove_build_file(ios_stub)
-  puts "LynxDevtool: dropped rts_inspector_manager_factory_stub_ios.cc (duplicate of the generic stub)"
 end

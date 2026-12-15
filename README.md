@@ -1,43 +1,55 @@
 # Lynx XCFramework Builder
 
-Minimal CI/CD wrapper that turns the Lynx CocoaPods stack into distributable XCFramework zips. Everything is generated on demand so the repo only stores build logic.
+Minimal CI/CD wrapper that builds the few Lynx pods an app cannot take from lynx-family's own release, as static XCFramework zips. Everything is generated on demand so the repo only stores build logic.
 
-The release set is derived from the build, not hand-maintained: every framework the `Pods-LynxPrebuild` scheme produces becomes an XCFramework and ships in the release, minus the CocoaPods umbrella target (`Pods_LynxPrebuild`, a static aggregate). Adding or removing a pod in the `Podfile` is therefore the only change needed to change what a release contains.
+lynx-family publishes prebuilt static XCFrameworks with every release, and [lynx-spm](https://github.com/lynx-family/lynx-spm) points SwiftPM at them. Most of them can be linked as they are: the core (`Lynx`, `LynxBase`, `LynxServiceAPI`, `PrimJS`) and the devtool stack (`LynxDevtool`, `BaseDevtool`, `DebugRouter`). Two cannot, because each official binary is one archive holding every subspec of its pod:
 
-To keep that from silently under-delivering, `build_xcframeworks.sh` diffs what it built against `Pods/Target Support Files/Pods-LynxPrebuild/Pods-LynxPrebuild-frameworks.sh` — the manifest Xcode itself uses to embed frameworks — and fails the build on any mismatch. A framework that stops being produced breaks CI instead of quietly vanishing from a release.
+- **`XElement`** carries all of its subspecs, so linking it pulls in `AnimaX`, `LynxTextra`, `ServalMarkdown`, `ServalSVG`, `skity`, `MJRefresh` and `SSZipArchive`. It is also built with the iOS 18.5 SDK, which drops the glass effects (see [GitHub Actions workflow](#github-actions-workflow)).
+- **`LynxService`** carries `Http`, `Image` and `Log` next to `Devtool`. Each one registers itself through `@LynxServiceRegister` once its object file is loaded, competing with services the app registers, and `Image` needs `SDWebImage`, `SDWebImageWebPCoder` and `libwebp`.
+
+This repo rebuilds just those two with the subspecs an app needs, and releases nothing else.
+
+## Official Stand-ins
+
+The pods built here must compile against the exact headers of the core binaries the app links. The podspecs under `official/` stand in for `Lynx`, `LynxServiceAPI` and `LynxDevtool`: they vend the official XCFrameworks instead of compiling sources, so CocoaPods resolves `XElement` and `LynxService` against them and compiles only those two. `rake official:fetch` downloads every framework those podspecs vend into `official/frameworks/`, verifying each zip against the checksum lynx-spm publishes for the version in `LYNX_VERSION`.
+
+`LynxDevtool`'s stand-in vends nothing: `LynxService/Devtool` depends on the pod but compiles against `Lynx` headers only. It preserves its own podspec file because CocoaPods rejects an empty spec.
+
+The stand-ins also explain why the whole build takes about a minute: no core source is compiled.
+
+## Static Linkage
+
+Everything is built with `use_frameworks! linkage: :static`, because the official core binaries are static archives. A dynamic `XElement` would carry a load command for `Lynx.framework`, which an app linking the official core never embeds, and would crash at launch.
+
+## Release Contents
+
+The release set is derived from the build, not hand-maintained: every pod CocoaPods compiles from source becomes an XCFramework and ships in the release. The stand-ins compile nothing, so adding or removing a source pod in the `Podfile` is the only change needed to change what a release contains.
+
+To keep that from silently under-delivering, `build_xcframeworks.sh` diffs what it built against the pods that have a `<Pod>-dummy.m` under `Pods/Target Support Files` — CocoaPods writes one only for pods it compiles — and fails the build on any mismatch. It also fails if any built slice is not a static archive.
 
 ## Subspec Selection
 
-The manifest cross-check above guards the set of frameworks, not what is inside each one. A pod that gains a subspec between releases changes a framework's contents while the framework count stays identical, so nothing fails — that is how the `4.0.1` release shipped `XElement` with four of its ten subspecs. When bumping versions, diff each pod's subspec list, not just its version.
+The cross-check above guards the set of frameworks, not what is inside each one. A pod that gains a subspec between releases changes a framework's contents while the framework count stays identical, so nothing fails — that is how the `4.0.1` release shipped `XElement` with four of its ten subspecs. When bumping versions, diff each pod's subspec list, not just its version.
 
-Two pods need their subspecs named explicitly in the `Podfile`:
+Both pods built here need their subspecs named explicitly in the `Podfile`:
 
-- **`XElement`** defaults to eleven subspecs. `Markdown`, `Behavior` and `AnimaX` cannot be built here at all: `Markdown` depends on `ServalMarkdown`, which pulls `LynxTextra`, a statically linked binary that CocoaPods will not embed under `use_frameworks!`; `AnimaX` (outside the default set) is itself a `static_framework` pod that also depends on `LynxTextra`. Since `Behavior` — the `LynxUI*AutoRegistry` glue — depends on `Markdown`, it is out too, which is why the host app has to register components itself. `SVG` and `Refresh` build fine but each adds a third-party framework (`ServalSVG`, `MJRefresh`) to the release. Everything else, `Video` included, is in.
-- **`LynxService`** declares no `default_subspecs`, which in CocoaPods means *all* of them. Naming `Devtool` is what keeps `Http`, `Image` and `Log` out; `Image` alone would add `SDWebImage`, `SDWebImageWebPCoder` and `libwebp`.
-
-Everything else is either at its own default (`Lynx`, `PrimJS`, `DebugRouter`) or has no default and is deliberately taken whole (`LynxDevtool`). Subspecs a pod adds for its own use — `Lynx/Gfx` and `LynxServiceAPI/Native` in 4.1.0 — arrive through `Lynx/Framework`'s own dependencies and need no `Podfile` entry.
+- **`XElement`** defaults to eleven subspecs. `Markdown`, `SVG` and `Refresh` each add a third-party framework (`ServalMarkdown` with `LynxTextra`, `ServalSVG`, `MJRefresh`), and `AnimaX` (outside the default set) adds `AnimaX` and `skity`. `Behavior` — the `LynxUI*AutoRegistry` glue — depends on `Markdown`, so it is out too, which is why the host app has to register components itself. Everything else, `Video` included, is in.
+- **`LynxService`** declares no `default_subspecs`, which in CocoaPods means *all* of them. Naming `Devtool` is what keeps `Http`, `Image` and `Log` out.
 
 ## Spec Sources
 
-lynx-family stopped publishing to CocoaPods trunk after 4.0.2 — their [Specs repo](https://github.com/lynx-family/Specs) states that "cocoapods trunk is no longer maintained". From 4.1.0 the `Lynx`, `LynxBase`, `LynxServiceAPI`, `LynxService`, `LynxDevtool`, `BaseDevtool` and `XElement` podspecs exist only in that self-hosted repo, which the `Podfile` lists as a `source` alongside the CDN. `PrimJS`, `DebugRouter` and `SocketRocket` still resolve from trunk; `Podfile.lock`'s `SPEC REPOS` section records which repo each pod came from.
-
-## Upstream Workarounds
-
-The `Podfile`'s `post_install` hook drops `rts_inspector_manager_factory_stub_ios.cc` from the `LynxDevtool` target. LynxDevtool 4.1.0's GN target compiles that file *in addition to* the generic `rts_inspector_manager_factory_stub.cc` on iOS, and both define `LynxRegisterRTSInspectorManagerFactory`. Upstream consumes LynxDevtool as a static framework, where the linker takes the first matching object out of the archive and never sees the second; a dynamic framework links every object and the archive fails with `ld: 1 duplicate symbols`. The generic stub is the one that must survive — it alone defines `LynxRegisterRTSInspectorManagerFactoryImpl`, which `LynxDevToolNGDarwinDelegate.mm` anchors — so the object set after the hook is exactly what 4.0.1 built. The hook is guarded on both files being present and becomes a no-op once upstream fixes the GN target; as of `4.3.0-nightly.202609090610` it has not.
-
-## Resource Bundle Handling
-
-Resource bundles (like `LynxResources.bundle` containing `lynx_core.js`) end up inside their owning framework automatically, because the `Podfile` uses `use_frameworks!` and dynamic frameworks carry their own resources. Nothing in the build script copies them; the XCFrameworks are self-contained as a consequence of the linkage choice.
+lynx-family stopped publishing to CocoaPods trunk after 4.0.2 — their [Specs repo](https://github.com/lynx-family/Specs) states that "cocoapods trunk is no longer maintained". The `XElement`, `LynxService` and `LynxServiceAPI` podspecs exist only in that self-hosted repo, which the `Podfile` lists as a `source` alongside the CDN. `Podfile.lock`'s `SPEC REPOS` section records which repo each pod came from.
 
 ## Local workflow
 
 ```bash
 bundle install
-bundle exec rake setup:all    # first run only (creates Xcode project + installs pods)
-bundle exec rake release:prepare
+bundle exec rake release:prepare   # downloads the official frameworks, installs pods, builds and zips
 ```
 
 Results are placed under `output/release/artifacts/`.
+
+All pod targets build for iOS 15.0, the oldest deployment target Xcode 27 accepts. Xcode 26 accepts older ones, but a single value keeps local and CI builds identical.
 
 ## GitHub Actions workflow
 
@@ -46,30 +58,29 @@ Results are placed under `output/release/artifacts/`.
 
 If you prefer manual releases, run the workflow via `workflow_dispatch`, download the artifacts, and create the release yourself.
 
-The job runs on the `macos-26` image and pins Xcode 26.2 — the oldest release that meets Apple's App Store submission requirement (Xcode 26 with the iOS 26 SDK), which is also the floor Firebase builds its binaries with. The SDK the frameworks are compiled against matters: code gated on the build SDK — such as `XElement`'s glass effects, which are compiled only when `__IPHONE_26_0` is available — is silently absent from a binary built with an older Xcode, with no build failure to point at it. The frameworks are Objective-C/C++ and carry no Swift module interfaces, so a newer Xcode would not hurt consumers on older ones; the pin is for reproducibility and for moving in step with the submission requirement rather than with every Xcode release.
+The job runs on the `macos-26` image and pins Xcode 26.2 — the oldest release that meets Apple's App Store submission requirement (Xcode 26 with the iOS 26 SDK), which is also the floor Firebase builds its binaries with. The SDK the frameworks are compiled against matters: code gated on the build SDK — such as `XElement`'s glass effects, which are compiled only when `__IPHONE_26_0` is available — is silently absent from a binary built with an older Xcode, with no build failure to point at it. As of 4.3.0 that gate exists only in `XElement`'s `LynxUIBlurView.m`, so the official core binaries, built with the iOS 18.5 SDK, lose nothing. The frameworks are Objective-C/C++ and carry no Swift module interfaces, so a newer Xcode would not hurt consumers on older ones; the pin is for reproducibility and for moving in step with the submission requirement rather than with every Xcode release.
 
 ## Using the binaries
 
-Each release contains one zip per framework CocoaPods would embed. The release notes are authoritative for a given tag — they list exactly what shipped, with each zip's SHA-256 checksum.
+Each release contains `XElement.xcframework.zip` and `LynxService.xcframework.zip`. The release notes are authoritative for a given tag — they list exactly what shipped, with each zip's SHA-256 checksum.
 
-These are dynamic frameworks, so you need every framework in the transitive closure of what you link. As of Lynx 4.1.0 the graph is:
+These are static frameworks that leave every Lynx symbol undefined, so link them together with the official binaries of the same Lynx version:
 
-| Group | Frameworks | Needed when |
+| Group | Frameworks | Source |
 | --- | --- | --- |
-| Core | `Lynx`, `LynxBase`, `LynxServiceAPI`, `PrimJS` | Always |
-| Devtool | `LynxService`, `LynxDevtool`, `BaseDevtool`, `DebugRouter`, `SocketRocket` | Only for debug builds — all-or-nothing, `LynxDevtool` links `SocketRocket` |
-| Extensions | `XElement` | Using the `XElement` UI components |
+| Core | `Lynx`, `LynxBase`, `LynxServiceAPI`, `PrimJS` | lynx-family release |
+| Devtool | `LynxDevtool`, `BaseDevtool`, `DebugRouter` | lynx-family release |
+| Devtool | `LynxService` | this repo |
+| Extensions | `XElement` | this repo |
 
-`Lynx` does not link any devtool framework, so a production app that skips the Devtool group needs just the four Core frameworks. `SocketRocket` is reachable only through `LynxDevtool`.
-
-Reference them from your `Package.swift`, copying the checksum out of the release notes table:
+`LynxDevtool` references `SocketRocket` without bundling it, so the app provides it. Reference this repo's frameworks from your `Package.swift`, copying the checksum out of the release notes table:
 
 ```swift
 .binaryTarget(
-    name: "Lynx",
-    url: "https://github.com/<owner>/<repo>/releases/download/<tag>/Lynx.xcframework.zip",
+    name: "XElement",
+    url: "https://github.com/<owner>/<repo>/releases/download/<tag>/XElement.xcframework.zip",
     checksum: "<checksum from release notes>"
 )
 ```
 
-Need to verify locally? `swift package compute-checksum output/release/artifacts/Lynx.xcframework.zip` and `shasum -a 256 output/release/artifacts/Lynx.xcframework.zip` both produce the value the release notes publish.
+Need to verify locally? `swift package compute-checksum output/release/artifacts/XElement.xcframework.zip` and `shasum -a 256 output/release/artifacts/XElement.xcframework.zip` both produce the value the release notes publish.

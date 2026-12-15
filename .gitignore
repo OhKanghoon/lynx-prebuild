@@ -42,3 +42,7 @@ vendor/bundle/
 # Temporary files
 *.tmp
 *.temp
+
+# Official Lynx frameworks downloaded by `rake official:fetch`
+official/frameworks/
+official/downloads/
