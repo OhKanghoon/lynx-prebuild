@@ -5,6 +5,7 @@ require 'digest'
 require 'fileutils'
 require 'json'
 require 'open-uri'
+require 'open3'
 require 'pathname'
 require 'shellwords'
 require 'xcodeproj'
@@ -18,11 +19,12 @@ module Release
   XCFRAMEWORK_DIR = File.join(OUTPUT_DIR, 'xcframeworks')
   ARTIFACT_DIR = File.join(OUTPUT_DIR, 'release', 'artifacts')
 
-  # Every XCFramework the build produces is released, so adding a source pod to
-  # the Podfile is enough to add it to the release. This glob is deliberately not
-  # the thing that decides completeness -- build_xcframeworks.sh asserts its output
-  # against the pods CocoaPods compiles and fails the build on any mismatch, so by
-  # the time we get here the directory is already known to hold exactly that set.
+  # Every XCFramework in the directory is released: the ones the build compiles,
+  # so adding a source pod to the Podfile is enough to add it to the release, and
+  # the official ones OfficialFrameworks.redistribute! adds afterwards. This glob is
+  # deliberately not the thing that decides completeness -- build_xcframeworks.sh
+  # asserts its output against the pods CocoaPods compiles and fails the build on
+  # any mismatch, and redistribute! raises on any framework it cannot produce.
   def frameworks
     ensure_xcframework_dir!
     names = Dir.glob(File.join(XCFRAMEWORK_DIR, '*.xcframework'))
@@ -65,8 +67,39 @@ module Release
     raise "Command failed: #{printable}" unless system(*command)
   end
 
+  # Debug info is almost all of an archive's size: the official Lynx simulator
+  # slice is 3.9 GB with it and 83 MB without. Tools that read a whole file to
+  # hash it, such as Tuist, fail on archives past 2 GB. Symbol names live in the
+  # symbol table, not in debug info, so crash reports still resolve to functions.
+  #
+  # strip skips object files without a symbol table, so a few official ones keep
+  # their debug info: empty translation units with no code that nothing can
+  # reference. Every object file with symbols must have none left.
+  def assert_no_debug_info!(name)
+    binaries = Dir.glob(File.join(ensure_framework!(name), '*', "#{name}.framework", name))
+    raise "No binaries found in #{name}.xcframework" if binaries.empty?
+
+    binaries.each do |binary|
+      load_commands, status = Open3.capture2('otool', '-l', binary)
+      raise "otool failed on #{binary}" unless status.success?
+
+      object_files = load_commands.split(/^(?=#{Regexp.escape(binary)}\()/).drop(1)
+      raise "No object files listed for #{binary}" if object_files.empty?
+
+      with_debug_info = object_files.select do |object_file|
+        symbol_count = object_file[/cmd LC_SYMTAB\n(?:.*\n)*?\s*nsyms (\d+)/, 1].to_i
+        symbol_count.positive? && object_file.include?('segname __DWARF')
+      end
+      next if with_debug_info.empty?
+
+      object_names = with_debug_info.map { |object_file| object_file.lines.first[/\((.+?)\)/, 1] }
+      raise "Debug info left in #{binary}: #{object_names.first(5).join(', ')}"
+    end
+  end
+
   def zip_framework(name)
     ensure_dirs!
+    assert_no_debug_info!(name)
     source = ensure_framework!(name)
     destination = artifact_zip_path(name)
     FileUtils.rm_f(destination)
@@ -83,14 +116,17 @@ module Release
 end
 
 # The core frameworks the app links come from lynx-family's own release. They are
-# downloaded here only so the pods built in this repo compile against the exact
-# headers of the binaries they will be linked with; they are never re-released.
+# downloaded so the pods built in this repo compile against the exact headers of
+# the binaries they will be linked with, and re-released without debug info.
 module OfficialFrameworks
   extend self
 
   ROOT = File.join(Release::ROOT, 'official')
   FRAMEWORKS_DIR = File.join(ROOT, 'frameworks')
   DOWNLOAD_DIR = File.join(ROOT, 'downloads')
+
+  # Every official framework the app links next to the ones built here.
+  REDISTRIBUTED = %w[BaseDevtool DebugRouter Lynx LynxBase LynxDevtool LynxServiceAPI PrimJS].freeze
 
   # Every framework vended by a podspec under official/, so adding one to a podspec
   # is enough to have it downloaded.
@@ -111,18 +147,46 @@ module OfficialFrameworks
   end
 
   def fetch!
-    FileUtils.mkdir_p([FRAMEWORKS_DIR, DOWNLOAD_DIR])
+    FileUtils.mkdir_p(FRAMEWORKS_DIR)
     published = artifacts
     names.each do |name|
-      artifact = published.fetch(name) { raise "#{name} is not published in lynx-spm #{version}" }
-      zip = File.join(DOWNLOAD_DIR, artifact.fetch('file'))
-      Release.run!('curl', '--fail', '--location', '--silent', '--show-error', '--output', zip, artifact.fetch('url')) unless File.exist?(zip)
-      actual = Digest::SHA256.file(zip).hexdigest
-      raise "Checksum mismatch for #{zip}: expected #{artifact.fetch('checksum')}, got #{actual}" unless actual == artifact.fetch('checksum')
-
+      zip = download!(name, published)
       FileUtils.rm_rf(File.join(FRAMEWORKS_DIR, "#{name}.xcframework"))
       Release.run!('ditto', '-x', '-k', zip, FRAMEWORKS_DIR)
     end
+  end
+
+  # Strips debug info in place, keeping the symbol table. Run after
+  # build_xcframeworks.sh, which starts by clearing the output directory.
+  def redistribute!
+    published = artifacts
+    REDISTRIBUTED.each do |name|
+      zip = download!(name, published)
+      destination = File.join(Release::XCFRAMEWORK_DIR, "#{name}.xcframework")
+      FileUtils.rm_rf(destination)
+      Release.run!('ditto', '-x', '-k', zip, Release::XCFRAMEWORK_DIR)
+      binaries = Dir.glob(File.join(destination, '*', "#{name}.framework", name))
+      raise "No binaries found in #{destination}" if binaries.empty?
+
+      # strip warns once for every object file without a symbol table, thousands
+      # of lines for Lynx. Its exit status still reports failures, and
+      # Release.assert_no_debug_info! checks the result before zipping.
+      binaries.each do |binary|
+        puts "→ xcrun strip -S #{binary.shellescape}"
+        raise "Command failed: xcrun strip -S #{binary.shellescape}" unless system('xcrun', 'strip', '-S', binary, err: File::NULL)
+      end
+    end
+  end
+
+  def download!(name, published)
+    FileUtils.mkdir_p(DOWNLOAD_DIR)
+    artifact = published.fetch(name) { raise "#{name} is not published in lynx-spm #{version}" }
+    zip = File.join(DOWNLOAD_DIR, artifact.fetch('file'))
+    Release.run!('curl', '--fail', '--location', '--silent', '--show-error', '--output', zip, artifact.fetch('url')) unless File.exist?(zip)
+    actual = Digest::SHA256.file(zip).hexdigest
+    raise "Checksum mismatch for #{zip}: expected #{artifact.fetch('checksum')}, got #{actual}" unless actual == artifact.fetch('checksum')
+
+    zip
   end
 end
 
@@ -180,11 +244,16 @@ namespace :build do
   task xcframeworks: 'setup:pods' do
     Release.run!('bash', Release.build_script)
   end
+
+  desc 'Add the official XCFrameworks the app links, stripped of debug info'
+  task redistributed: :xcframeworks do
+    OfficialFrameworks.redistribute!
+  end
 end
 
 namespace :package do
   desc 'Extract required XCFrameworks and compress them into zip files'
-  task zip: 'build:xcframeworks' do
+  task zip: 'build:redistributed' do
     Release.frameworks.each { |name| Release.zip_framework(name) }
   end
 end

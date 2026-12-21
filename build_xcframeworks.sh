@@ -51,7 +51,8 @@ if ! xcodebuild archive \
     -sdk iphonesimulator \
     -quiet \
     SKIP_INSTALL=NO \
-    BUILD_LIBRARY_FOR_DISTRIBUTION=YES; then
+    BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+    GCC_GENERATE_DEBUGGING_SYMBOLS=NO; then
     echo -e "${RED}❌ iOS Simulator Archive build failed${NC}"
     exit 1
 fi
@@ -71,7 +72,8 @@ if ! xcodebuild archive \
     -sdk iphoneos \
     -quiet \
     SKIP_INSTALL=NO \
-    BUILD_LIBRARY_FOR_DISTRIBUTION=YES; then
+    BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+    GCC_GENERATE_DEBUGGING_SYMBOLS=NO; then
     echo -e "${RED}❌ iOS Device Archive build failed${NC}"
     exit 1
 fi

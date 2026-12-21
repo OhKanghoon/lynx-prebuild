@@ -1,13 +1,13 @@
 # Lynx XCFramework Builder
 
-Minimal CI/CD wrapper that builds the few Lynx pods an app cannot take from lynx-family's own release, as static XCFramework zips. Everything is generated on demand so the repo only stores build logic.
+Minimal CI/CD wrapper that releases, as static XCFramework zips, every Lynx framework an app links: the few pods it cannot take from lynx-family's own release, rebuilt, and the rest of lynx-family's frameworks without their debug info. Everything is generated on demand so the repo only stores build logic.
 
-lynx-family publishes prebuilt static XCFrameworks with every release, and [lynx-spm](https://github.com/lynx-family/lynx-spm) points SwiftPM at them. Most of them can be linked as they are: the core (`Lynx`, `LynxBase`, `LynxServiceAPI`, `PrimJS`) and the devtool stack (`LynxDevtool`, `BaseDevtool`, `DebugRouter`). Two cannot, because each official binary is one archive holding every subspec of its pod:
+lynx-family publishes prebuilt static XCFrameworks with every release, and [lynx-spm](https://github.com/lynx-family/lynx-spm) points SwiftPM at them. Most of them only need their debug info stripped (see [Debug Info](#debug-info)): the core (`Lynx`, `LynxBase`, `LynxServiceAPI`, `PrimJS`) and the devtool stack (`LynxDevtool`, `BaseDevtool`, `DebugRouter`). Two cannot, because each official binary is one archive holding every subspec of its pod:
 
 - **`XElement`** carries all of its subspecs, so linking it pulls in `AnimaX`, `LynxTextra`, `ServalMarkdown`, `ServalSVG`, `skity`, `MJRefresh` and `SSZipArchive`. It is also built with the iOS 18.5 SDK, which drops the glass effects (see [GitHub Actions workflow](#github-actions-workflow)).
 - **`LynxService`** carries `Http`, `Image` and `Log` next to `Devtool`. Each one registers itself through `@LynxServiceRegister` once its object file is loaded, competing with services the app registers, and `Image` needs `SDWebImage`, `SDWebImageWebPCoder` and `libwebp`.
 
-This repo rebuilds just those two with the subspecs an app needs, and releases nothing else.
+This repo rebuilds just those two with the subspecs an app needs.
 
 ## Official Stand-ins
 
@@ -26,6 +26,19 @@ Everything is built with `use_frameworks! linkage: :static`, because the officia
 The release set is derived from the build, not hand-maintained: every pod CocoaPods compiles from source becomes an XCFramework and ships in the release. The stand-ins compile nothing, so adding or removing a source pod in the `Podfile` is the only change needed to change what a release contains.
 
 To keep that from silently under-delivering, `build_xcframeworks.sh` diffs what it built against the pods that have a `<Pod>-dummy.m` under `Pods/Target Support Files` — CocoaPods writes one only for pods it compiles — and fails the build on any mismatch. It also fails if any built slice is not a static archive.
+
+The official frameworks are the other part of the release, listed in `OfficialFrameworks::REDISTRIBUTED` in the `Rakefile`. That list is hand-maintained, because nothing in the build links them: keep it equal to the official frameworks the app links next to the ones built here.
+
+## Debug Info
+
+Released binaries carry no debug info, and packaging fails if any object file with symbols still has some.
+
+lynx-family's archives keep the DWARF of every object file, which is almost all of their size: the `Lynx` simulator slice is 3.9 GB with it and 83 MB without. Tools that read a whole file to hash it fail on archives past 2 GB; Tuist's selective testing and binary caching stop at `Lynx` with `Couldn't find file to calculate hash`. Firebase ships its binaries the same way, building them with `GCC_GENERATE_DEBUGGING_SYMBOLS=NO`.
+
+- The pods built here are compiled with `GCC_GENERATE_DEBUGGING_SYMBOLS=NO`.
+- The official frameworks go through `strip -S`, which removes debug info and keeps the symbol table. They are not signed, so changing their binaries invalidates nothing. `strip` skips object files without a symbol table, so a few empty translation units in `Lynx` keep theirs; they hold no code, and the packaging check only requires object files with symbols to be clean.
+
+Symbol names live in the symbol table, so crash reports still resolve Lynx frames to functions. Only file and line information is lost.
 
 ## Subspec Selection
 
@@ -62,18 +75,18 @@ The job runs on the `macos-26` image and pins Xcode 26.2 — the oldest release 
 
 ## Using the binaries
 
-Each release contains `XElement.xcframework.zip` and `LynxService.xcframework.zip`. The release notes are authoritative for a given tag — they list exactly what shipped, with each zip's SHA-256 checksum.
+Each release contains an `<Name>.xcframework.zip` for every framework below. The release notes are authoritative for a given tag — they list exactly what shipped, with each zip's SHA-256 checksum.
 
-These are static frameworks that leave every Lynx symbol undefined, so link them together with the official binaries of the same Lynx version:
+They are static frameworks; link them together:
 
 | Group | Frameworks | Source |
 | --- | --- | --- |
-| Core | `Lynx`, `LynxBase`, `LynxServiceAPI`, `PrimJS` | lynx-family release |
-| Devtool | `LynxDevtool`, `BaseDevtool`, `DebugRouter` | lynx-family release |
-| Devtool | `LynxService` | this repo |
-| Extensions | `XElement` | this repo |
+| Core | `Lynx`, `LynxBase`, `LynxServiceAPI`, `PrimJS` | lynx-family release, stripped |
+| Devtool | `LynxDevtool`, `BaseDevtool`, `DebugRouter` | lynx-family release, stripped |
+| Devtool | `LynxService` | built here |
+| Extensions | `XElement` | built here |
 
-`LynxDevtool` references `SocketRocket` without bundling it, so the app provides it. Reference this repo's frameworks from your `Package.swift`, copying the checksum out of the release notes table:
+`LynxDevtool` references `SocketRocket` without bundling it, so the app provides it. Reference the frameworks from your `Package.swift`, copying the checksum out of the release notes table:
 
 ```swift
 .binaryTarget(
